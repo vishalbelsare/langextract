@@ -12,7 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for provider plugin system."""
+"""Tests for provider plugin system.
+
+Note: This file contains test helper classes that intentionally have
+few public methods. The too-few-public-methods warnings are expected.
+"""
 
 from importlib import metadata
 import os
@@ -21,7 +25,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
-import types
+import types as builtin_types
 from unittest import mock
 import uuid
 
@@ -29,6 +33,29 @@ from absl.testing import absltest
 import pytest
 
 import langextract as lx
+from langextract.core import base_model
+from langextract.core import types
+
+
+def _create_mock_entry_points(entry_points_list):
+  """Create a mock EntryPoints object for testing.
+
+  Args:
+    entry_points_list: List of entry points to return for langextract.providers.
+
+  Returns:
+    A mock object that behaves like importlib.metadata.EntryPoints.
+  """
+
+  class MockEntryPoints:  # pylint: disable=too-few-public-methods
+    """Mock EntryPoints that implements select() method."""
+
+    def select(self, group=None):
+      if group == "langextract.providers":
+        return entry_points_list
+      return []
+
+  return MockEntryPoints()
 
 
 class PluginSmokeTest(absltest.TestCase):
@@ -37,9 +64,11 @@ class PluginSmokeTest(absltest.TestCase):
   def setUp(self):
     super().setUp()
     lx.providers.registry.clear()
-    lx.providers._PLUGINS_LOADED = False
+    # Always reset both flags to ensure clean state
+    lx.providers._reset_for_testing()
+    # Register cleanup
     self.addCleanup(lx.providers.registry.clear)
-    self.addCleanup(setattr, lx.providers, "_PLUGINS_LOADED", False)
+    self.addCleanup(lx.providers._reset_for_testing)
 
   def test_plugin_discovery_and_usage(self):
     """Test plugin discovery via entry points.
@@ -50,18 +79,18 @@ class PluginSmokeTest(absltest.TestCase):
 
     def _ep_load():
       @lx.providers.registry.register(r"^plugin-model")
-      class PluginProvider(lx.inference.BaseLanguageModel):
+      class PluginProvider(base_model.BaseLanguageModel):  # pylint: disable=too-few-public-methods
 
         def __init__(self, model_id=None, **kwargs):
           super().__init__()
           self.model_id = model_id
 
         def infer(self, batch_prompts, **kwargs):
-          return [[lx.inference.ScoredOutput(score=1.0, output="ok")]]
+          return [[types.ScoredOutput(score=1.0, output="ok")]]
 
       return PluginProvider
 
-    ep = types.SimpleNamespace(
+    ep = builtin_types.SimpleNamespace(
         name="plugin_provider",
         group="langextract.providers",
         value="my_pkg:PluginProvider",
@@ -69,11 +98,7 @@ class PluginSmokeTest(absltest.TestCase):
     )
 
     with mock.patch.object(
-        metadata,
-        "entry_points",
-        side_effect=lambda **kw: [ep]
-        if kw.get("group") == "langextract.providers"
-        else [],
+        metadata, "entry_points", return_value=_create_mock_entry_points([ep])
     ):
       lx.providers.load_plugins_once()
 
@@ -104,14 +129,18 @@ class PluginSmokeTest(absltest.TestCase):
     def _bad_load():
       raise ImportError("Plugin not found")
 
-    bad_ep = types.SimpleNamespace(
+    bad_ep = builtin_types.SimpleNamespace(
         name="bad_plugin",
         group="langextract.providers",
         value="bad_pkg:BadProvider",
         load=_bad_load,
     )
 
-    with mock.patch.object(metadata, "entry_points", return_value=[bad_ep]):
+    with mock.patch.object(
+        metadata,
+        "entry_points",
+        return_value=_create_mock_entry_points([bad_ep]),
+    ):
       lx.providers.load_plugins_once()
 
       providers = lx.providers.registry.list_providers()
@@ -120,10 +149,11 @@ class PluginSmokeTest(absltest.TestCase):
           list,
           "Registry should remain functional after import error",
       )
-      self.assertEqual(
+      # Built-in providers should still be loaded even if plugin fails
+      self.assertGreater(
           len(providers),
           0,
-          "Broken EP should not partially register",
+          "Built-in providers should still be available after plugin failure",
       )
 
   def test_load_plugins_once_is_idempotent(self):
@@ -131,14 +161,14 @@ class PluginSmokeTest(absltest.TestCase):
 
     def _ep_load():
       @lx.providers.registry.register(r"^plugin-model")
-      class Plugin(lx.inference.BaseLanguageModel):
+      class Plugin(base_model.BaseLanguageModel):  # pylint: disable=too-few-public-methods
 
         def infer(self, *a, **k):
-          return [[lx.inference.ScoredOutput(score=1.0, output="ok")]]
+          return [[types.ScoredOutput(score=1.0, output="ok")]]
 
       return Plugin
 
-    ep = types.SimpleNamespace(
+    ep = builtin_types.SimpleNamespace(
         name="plugin_provider",
         group="langextract.providers",
         value="pkg:Plugin",
@@ -146,11 +176,7 @@ class PluginSmokeTest(absltest.TestCase):
     )
 
     with mock.patch.object(
-        metadata,
-        "entry_points",
-        side_effect=lambda **kw: [ep]
-        if kw.get("group") == "langextract.providers"
-        else [],
+        metadata, "entry_points", return_value=_create_mock_entry_points([ep])
     ) as m:
       lx.providers.load_plugins_once()
       lx.providers.load_plugins_once()  # should be a no-op
@@ -162,7 +188,7 @@ class PluginSmokeTest(absltest.TestCase):
     class NotAProvider:  # pylint: disable=too-few-public-methods
       """Dummy class to test non-provider handling."""
 
-    bad_ep = types.SimpleNamespace(
+    bad_ep = builtin_types.SimpleNamespace(
         name="bad",
         group="langextract.providers",
         value="bad:NotAProvider",
@@ -172,9 +198,7 @@ class PluginSmokeTest(absltest.TestCase):
     with mock.patch.object(
         metadata,
         "entry_points",
-        side_effect=lambda **kw: [bad_ep]
-        if kw.get("group") == "langextract.providers"
-        else [],
+        return_value=_create_mock_entry_points([bad_ep]),
     ):
       lx.providers.load_plugins_once()
       # The system should remain functional even if a bad provider is loaded
@@ -198,14 +222,14 @@ class PluginSmokeTest(absltest.TestCase):
 
     def _ep_load():
       @lx.providers.registry.register(r"^gemini", priority=50)
-      class OverrideGemini(lx.inference.BaseLanguageModel):
+      class OverrideGemini(base_model.BaseLanguageModel):  # pylint: disable=too-few-public-methods
 
         def infer(self, batch_prompts, **kwargs):
-          return [[lx.inference.ScoredOutput(score=1.0, output="override")]]
+          return [[types.ScoredOutput(score=1.0, output="override")]]
 
       return OverrideGemini
 
-    ep = types.SimpleNamespace(
+    ep = builtin_types.SimpleNamespace(
         name="override_gemini",
         group="langextract.providers",
         value="pkg:OverrideGemini",
@@ -213,11 +237,7 @@ class PluginSmokeTest(absltest.TestCase):
     )
 
     with mock.patch.object(
-        metadata,
-        "entry_points",
-        side_effect=lambda **kw: [ep]
-        if kw.get("group") == "langextract.providers"
-        else [],
+        metadata, "entry_points", return_value=_create_mock_entry_points([ep])
     ):
       lx.providers.load_plugins_once()
 
@@ -234,14 +254,14 @@ class PluginSmokeTest(absltest.TestCase):
 
     def _ep_load():
       @lx.providers.registry.register(r"^plugin-resolve")
-      class ResolveMePlease(lx.inference.BaseLanguageModel):
+      class ResolveMePlease(base_model.BaseLanguageModel):  # pylint: disable=too-few-public-methods
 
         def infer(self, batch_prompts, **kwargs):
-          return [[lx.inference.ScoredOutput(score=1.0, output="ok")]]
+          return [[types.ScoredOutput(score=1.0, output="ok")]]
 
       return ResolveMePlease
 
-    ep = types.SimpleNamespace(
+    ep = builtin_types.SimpleNamespace(
         name="resolver_plugin",
         group="langextract.providers",
         value="pkg:ResolveMePlease",
@@ -249,11 +269,7 @@ class PluginSmokeTest(absltest.TestCase):
     )
 
     with mock.patch.object(
-        metadata,
-        "entry_points",
-        side_effect=lambda **kw: [ep]
-        if kw.get("group") == "langextract.providers"
-        else [],
+        metadata, "entry_points", return_value=_create_mock_entry_points([ep])
     ):
       lx.providers.load_plugins_once()
 
@@ -285,7 +301,7 @@ class PluginSmokeTest(absltest.TestCase):
 
     def _ep_load():
       @lx.providers.registry.register(r"^custom-schema-test")
-      class SchemaTestProvider(lx.inference.BaseLanguageModel):
+      class SchemaTestProvider(base_model.BaseLanguageModel):
 
         def __init__(self, model_id=None, **kwargs):
           super().__init__()
@@ -302,11 +318,11 @@ class PluginSmokeTest(absltest.TestCase):
               if self.schema_config
               else "No schema"
           )
-          return [[lx.inference.ScoredOutput(score=1.0, output=output)]]
+          return [[types.ScoredOutput(score=1.0, output=output)]]
 
       return SchemaTestProvider
 
-    ep = types.SimpleNamespace(
+    ep = builtin_types.SimpleNamespace(
         name="schema_test",
         group="langextract.providers",
         value="test:SchemaTestProvider",
@@ -314,11 +330,7 @@ class PluginSmokeTest(absltest.TestCase):
     )
 
     with mock.patch.object(
-        metadata,
-        "entry_points",
-        side_effect=lambda **kw: [ep]
-        if kw.get("group") == "langextract.providers"
-        else [],
+        metadata, "entry_points", return_value=_create_mock_entry_points([ep])
     ):
       lx.providers.load_plugins_once()
 
@@ -392,7 +404,7 @@ class PluginE2ETest(absltest.TestCase):
 
     def _ep_load():
       @lx.providers.registry.register(r"^e2e-schema-test")
-      class SchemaE2EProvider(lx.inference.BaseLanguageModel):
+      class SchemaE2EProvider(base_model.BaseLanguageModel):
 
         def __init__(self, model_id=None, **kwargs):
           super().__init__()
@@ -412,11 +424,11 @@ class PluginE2ETest(absltest.TestCase):
             )
           else:
             output = '{"extractions": []}'
-          return [[lx.inference.ScoredOutput(score=1.0, output=output)]]
+          return [[types.ScoredOutput(score=1.0, output=output)]]
 
       return SchemaE2EProvider
 
-    ep = types.SimpleNamespace(
+    ep = builtin_types.SimpleNamespace(
         name="schema_e2e",
         group="langextract.providers",
         value="test:SchemaE2EProvider",
@@ -430,11 +442,7 @@ class PluginE2ETest(absltest.TestCase):
     self.addCleanup(setattr, lx.providers, "_PLUGINS_LOADED", False)
 
     with mock.patch.object(
-        metadata,
-        "entry_points",
-        side_effect=lambda **kw: [ep]
-        if kw.get("group") == "langextract.providers"
-        else [],
+        metadata, "entry_points", return_value=_create_mock_entry_points([ep])
     ):
       lx.providers.load_plugins_once()
 
@@ -484,6 +492,22 @@ class PluginE2ETest(absltest.TestCase):
     4. Uninstalls and verifies cleanup
     """
 
+    # Skip in Bazel environment where pip operations don't work
+    if os.environ.get("TEST_TMPDIR") or os.environ.get(
+        "BUILD_WORKING_DIRECTORY"
+    ):
+      self.skipTest("pip install tests don't work in Bazel sandbox")
+
+    # Also skip if pip is not available
+    try:
+      subprocess.run(
+          [sys.executable, "-m", "pip", "--version"],
+          capture_output=True,
+          check=True,
+      )
+    except (subprocess.CalledProcessError, FileNotFoundError):
+      self.skipTest("pip not available in test environment")
+
     with tempfile.TemporaryDirectory() as tmpdir:
       pkg_name = f"test_langextract_plugin_{uuid.uuid4().hex[:8]}"
       pkg_dir = Path(tmpdir) / pkg_name
@@ -494,6 +518,8 @@ class PluginE2ETest(absltest.TestCase):
 
       (pkg_dir / pkg_name / "provider.py").write_text(textwrap.dedent("""
         import langextract as lx
+        from langextract.core import base_model
+        from langextract.core import types
 
         USED_BY_EXTRACT = False
 
@@ -515,7 +541,7 @@ class PluginE2ETest(absltest.TestCase):
                 return True
 
         @lx.providers.registry.register(r'^test-pip-model', priority=50)
-        class TestPipProvider(lx.inference.BaseLanguageModel):
+        class TestPipProvider(base_model.BaseLanguageModel):
             def __init__(self, model_id, **kwargs):
                 super().__init__()
                 self.model_id = model_id
@@ -529,7 +555,7 @@ class PluginE2ETest(absltest.TestCase):
                 global USED_BY_EXTRACT
                 USED_BY_EXTRACT = True
                 schema_info = "with_schema" if self.schema_config else "no_schema"
-                return [[lx.inference.ScoredOutput(score=1.0, output=f"pip test response: {schema_info}")]]
+                return [[types.ScoredOutput(score=1.0, output=f"pip test response: {schema_info}")]]
       """))
 
       (pkg_dir / "pyproject.toml").write_text(textwrap.dedent(f"""
